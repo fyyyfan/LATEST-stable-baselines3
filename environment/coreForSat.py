@@ -1,3 +1,4 @@
+from typing import IO
 import numpy as np
 from math import atan2, atan, acos, asin, sin, cos, pi, pow, sqrt, erfc, degrees, radians, log2
 from skyfield.api import EarthSatellite, load
@@ -76,6 +77,9 @@ logger = setup_logger()
 '''
     自定义卫星和用户类
 '''
+# 【优化】预加载 timescale 对象，避免每次调用都重新加载
+_TIMESCALE = load.timescale()
+
 @dataclass
 class Time:
     """时间类，用于卫星位置计算"""
@@ -87,9 +91,9 @@ class Time:
     second: float = 0.0
 
     def to_skyfield_time(self):
-        """转换为skyfield时间对象"""
-        return load.timescale().utc(self.year, self.month, self.day, 
-                                  self.hour, self.minute, self.second)
+        """转换为skyfield时间对象【优化】使用全局 timescale 对象"""
+        return _TIMESCALE.utc(self.year, self.month, self.day, 
+                              self.hour, self.minute, self.second)
 
 # # 服务实例类
 # class ServiceInstance(object):
@@ -100,9 +104,9 @@ class Time:
 # 任务请求实例类
 class Task(object):
     def __init__(self, size, cycles, max_delay):
-        self.task_size = size            # Z_i
+        self.task_size = size            # Z_i kbit
         self.computing_requirement = cycles  # k_i 单位数据所需CPU周期数
-        self.delay_requirement = max_delay   # D_i
+        self.delay_requirement = max_delay   # D_i 秒
     
     def total_cpu_cycles(self) -> float:
         """
@@ -153,7 +157,7 @@ class IoTDevice(UserCluster):
                  lambda0: float,          # 单个设备的任务到达率 λ0
                  f_local: float,          # f_i^{loc}, 本地 CPU 频率 (Hz 或 cycles/s)
                  p_tx: float,             # P_i^{tx}, 上行发射功率 (W)
-                 kappa_ue: float,         # κ_ue, 本地能耗系数
+                 kappa_ue: float,         # κ_ue, 本地能耗系数 (J/cycles)
                  default_task: Task = None):
         super().__init__(id, lon, lat, task=default_task, task_size=default_task.task_size if default_task else 0)
 
@@ -174,19 +178,16 @@ class IoTDevice(UserCluster):
         
         for _ in range(num_arrivals):
             # --- 参数分布设置 (建议根据具体论文场景调整) ---
+            #创建任务参数
             
-            # Z_i: 任务大小，均匀分布 [1, 5] MBytes -> 转换为 bits
-            # 1 Byte = 8 bits, 1 MB = 10^6 Bytes
-            size_mb = np.random.uniform(1.0, 5.0) 
-            z_i = size_mb * 1e6 * 8  
+            # Z_i: 任务大小，均匀分布 [500, 1000] kbit
+            z_i = int(np.random.uniform(5, 10)) * 1e2  
             
-            # k_i: 计算密度，均匀分布 [600, 1000] cycles/bit
-            # 图片处理通常较高，简单日志处理较低
-            k_i = np.random.uniform(600, 1000)
+            # k_i: 计算密度，均匀分布 [] Gcycles/kbit
+            k_i = int(np.random.uniform(2, 10)) * 1e-4
             
-            # D_i: 截止期，均匀分布 [0.5, 2.0] 秒
-            # 也可以设为与任务大小正相关: D_i = z_i * alpha + noise
-            d_i = np.random.uniform(0.5, 2.0)
+            # D_i
+            d_i = 3
             
             # --- 实例化任务 ---
             task = Task(size=z_i, cycles=k_i, max_delay=d_i)
@@ -199,14 +200,16 @@ class CloudServer(UserCluster):
     """
     简化的云端计算节点，为了复用usercluster的属性和方法继承
     """
-    def __init__(self, f_cloud: float):
-        self.f_cloud = f_cloud  # f_cloud, 云端计算频率 (cycles/s)
+    def __init__(self, id, lon, lat, f_cloud: float):
+        super().__init__(id=id, lon=lon, lat=lat, task=None, task_size=None)
+        self.f_cloud = f_cloud  # f_cloud, 云端计算频率 (Gcycles/s)
+
 
     def compute_delay(self, task: Task) -> float:
         """
         计算云端计算延迟：T_cloud^{exec} = (Z_i * k_i) / f_cloud
         """
-        total_cycles = task.task_size * task.computing_requirement
+        total_cycles = task.task_size * task.computing_requirement #Gcycles
         return total_cycles / self.f_cloud
 
 class SatelliteNode(object):
@@ -230,7 +233,7 @@ class SatelliteNode(object):
         self.comp_resource = comp_resource
         # 卫星计算能耗系数
         self.kappa_sat = kappa_sat
-        # 队列最大长度（任务数）
+        # 队列最大长度
         self.buffer_capacity = buffer_capacity
         # 发射功率
         self.tran_power = tran_power
@@ -246,6 +249,9 @@ class SatelliteNode(object):
         self.service_users = []
         # 可见目标卫星列表, SatelliteNode类
         self.target_sat_list = []
+        # 【优化】位置缓存：存储 (time_key, position) 避免重复计算
+        self._pos_cache_key = None
+        self._pos_cache_value = None
         # 【新增】轨道速度，单位：km/s
         # self.velocity = self._compute_orbit_velocity(h)  # km/s
 
@@ -263,6 +269,7 @@ class SatelliteNode(object):
     def _satellite_pos(self, time: Time, pos='xyz'):
         """
         计算某时刻卫星对象的位置
+        【优化】添加位置缓存，同一时刻只计算一次
 
         Args:
             yr, mon, day, hr, mins, sec: 年月日时分秒
@@ -273,6 +280,14 @@ class SatelliteNode(object):
         Return: 
             坐标列表
         """
+        # 生成缓存键（使用时间和输出格式作为键）
+        cache_key = (time.year, time.month, time.day, time.hour, time.minute, time.second, pos)
+        
+        # 检查缓存
+        if self._pos_cache_key == cache_key:
+            return self._pos_cache_value
+        
+        # 缓存未命中，进行计算
         t = time.to_skyfield_time()
         geocentric = self.sat.at(t)
         # 转化为wgs84
@@ -282,13 +297,19 @@ class SatelliteNode(object):
         alt = wgs84_pos.elevation.km
         # 按格式输出
         if pos == 'xyz':
-            return [
+            result = [
                 (alt + wgs84.radius.km) * cos(lat/180*pi) * cos(lon/180*pi),
                 (alt + wgs84.radius.km) * cos(lat/180*pi) * sin(lon/180*pi),
                 (alt + wgs84.radius.km) * sin(lat/180*pi)
             ]
-            # return geocentric.position.km.tolist()
-        return [lon, lat, alt+wgs84.radius.km] 
+        else:
+            result = [lon, lat, alt+wgs84.radius.km]
+        
+        # 更新缓存
+        self._pos_cache_key = cache_key
+        self._pos_cache_value = result
+        
+        return result 
     
     def _get_visible_user(self, users: IoTDevice, time: Time):
         '''
@@ -320,144 +341,70 @@ class SatMECNode(SatelliteNode):
                  tle_line1, tle_line2,
                  comp_resource:float,   # f_s^{comp}, 卫星计算频率
                  kappa_sat: float,           # κ_sat, 卫星计算能耗系数
-                 buffer_capacity: float # 队列容量上限 (Cycles)
+                 buffer_capacity: float # 队列容量上限 (GCycles)
                  ):
         super().__init__(id, h, i, tran_power, tran_gain, rec_gain, tle_line1, tle_line2, comp_resource, kappa_sat, buffer_capacity)
 
-        # # 当前队列积压 (Cycles)
+        # # 当前队列积压 (GCycles)
         self.queue_backlog = 0.0
+        # FIFO 任务队列：每项 (device, cycles_remaining)，用于任务完成后从 service_users 移除 device
+        self.task_queue = []
 
-    def update_queue(self, arrival_cycles: float, duration: float):
+    def enqueue_task(self, device, cycles: float) -> bool:
         """
-        更新队列状态 (在每个时隙结束时调用)
-        :param arrival_cycles: 本时隙内卸载到该卫星的总任务计算量 (Cycles)，由卸载决策产生的任务计算量
-        :param duration: 时隙持续时间 tau (s)
-        :return: overflow_flag (是否发生溢出), processed_cycles (实际处理量)
+        将任务入队（整包接受或整包拒绝）。
+        :param device: 产生该任务的设备，用于维护 service_users
+        :param cycles: 任务计算量 (Cycles)
+        :return: True 表示溢出（拒绝入队），False 表示入队成功
         """
-        # 1. 计算本时隙卫星能提供的最大计算量
-        # capacity = frequency (cycles/s) * time (s)
+        if self.queue_backlog + cycles > self.buffer_capacity:
+            return True  # 整包拒绝
+
+        self.task_queue.append((device, cycles))
+        self.queue_backlog += cycles
+        if device not in self.service_users:
+            self.service_users.append(device)
+        return False
+
+    def process_queue(self, duration: float) -> tuple[bool, float]:
+        """
+        按 FIFO 处理队列，消耗 duration 秒的计算量；任务完成后从 service_users 移除该 device（若队列中无该 device 其它任务）。
+        每步每星只调用一次。
+        :param duration: 时隙持续时间 (s)
+        :return: (overflow_flag, processed_cycles)，溢出仅在入队时产生，此处恒为 False
+        """
         service_capacity = self.comp_resource * duration
-        
-        # 2. 队列演进: Q(t+1) = Q(t) - Service + Arrival
-        # 注意顺序：通常先处理队列里的，同时新任务进入缓冲区等待
-        
-        # 实际处理掉的量不能超过当前积压
-        actually_processed = min(self.queue_backlog, service_capacity)
-        
-        # 更新积压
-        self.queue_backlog = self.queue_backlog - actually_processed + arrival_cycles
-        
-        # 3. 检查溢出 (Overflow)
-        # 如果超出缓冲区上限，需要丢包或给予 RL 巨额惩罚
-        overflow = False
-        if self.queue_backlog > self.buffer_capacity:
-            overflow = True
-            # 物理上溢出部分会被丢弃，或者保留满队列
-            self.queue_backlog = self.buffer_capacity 
-            
-        return overflow, actually_processed
+        remaining = service_capacity
+        processed = 0.0
+        while remaining > 0 and self.task_queue:
+            device, cycles = self.task_queue[0]
+            if cycles <= remaining:
+                remaining -= cycles
+                processed += cycles
+                self.queue_backlog -= cycles
+                self.task_queue.pop(0)
+                if not any(d is device for d, _ in self.task_queue):
+                    try:
+                        self.service_users.remove(device)
+                    except ValueError:
+                        pass
+            else:
+                self.task_queue[0] = (device, cycles - remaining)
+                self.queue_backlog -= remaining
+                processed += remaining
+                remaining = 0.0
+        return False, processed
 
     def get_queue_delay(self):
         """
-        计算任务的排队时延
-        新任务到达时，需要等待当前积压被处理完
+        计算排队时延：新任务到达后，需要等待当前队列积压被处理完的时间。
+        应在「本任务入队前」调用，此时 queue_backlog 不包含本任务；
+        若在 enqueue_task 之后调用，则排队时延会包含本任务的计算量，与计算时延重复。
         """
         if self.comp_resource <= 0:
             return float('inf')
         return self.queue_backlog / self.comp_resource
 
-
-
-# class SatelliteObs(object):
-#     '''
-#     卫星智能体观测空间
-#     '''
-#     def __init__(self):
-#         self.task_sizes = None  # W^n_t: List[float], 每个用户簇任务数据大小
-#         self.neighbor_distances = None # d^n_t: List[float], 与各目标卫星的传输距离
-#         self.neighbor_data_rates = None # R^n_t: List[float], 与各目标卫星的链路传输速率
-#         self.neighbor_comp_rsc = None # f^n_t: List[float], 目标卫星可用计算资源
-#         self.neighbor_visibility_remain_time = None # T^n_t: List[float], 与各目标卫星的剩余可见时间，不确定是否需要
-
-# class SatelliteAction(object):
-#     '''
-#     卫星智能体动作空间
-#     '''
-#     """
-#     语义友好的动作类：可以表示为具体动作 dict，也可以编码为整数编号，适用于策略网络。
-#     """
-#     def __init__(self, action_id: int = 0):
-#         self.action_id = action_id  # 离散动作编号，0 表示不迁移，默认不迁移
-#         # 新增属性，用于记录动作的语义
-#         self.target_sat = None
-#         self.service_instance = None
-#         self.user = None
-
-#     def decode(self, target_sat_list):
-#         """
-#         将离散动作编号解码为语义动作元组 (service_id, target_id)
-#         Args:
-#             target_sat_list: 目标卫星列表
-#         Return: 
-#             service_id：服务索引
-#             target_id：目标卫星ID
-#             (-1, -1) 表示不迁移
-#         """
-#         if self.action_id == 0:
-#             return -1, -1
-
-#         index = self.action_id - 1
-#         max_target_sat_num = 4  # 固定最大目标卫星数
-#         service_id = index // max_target_sat_num
-#         target_index = index % max_target_sat_num
-        
-#         # 根据 target_index 获取 target_id
-#         if target_index < len(target_sat_list):
-#             target_id = target_sat_list[target_index].id
-#         else:
-#             target_id = -1  # 无效的 target_index
-
-#         return service_id, target_id
-
-#     @staticmethod
-#     def encode(service_id: int, target_id: int, target_sat_list) -> int:
-#         """
-#         将语义动作 (service_id, target_id) 编码为离散动作编号
-#         Args:
-#             service_id: 服务索引
-#             target_id: 目标卫星ID
-#             target_sat_list: 目标卫星列表
-#         Returns:
-#             action_id: 编码后的动作ID
-#         """
-#         max_target_sat_num = 4  # 固定最大目标卫星数
-#         if service_id < 0 or target_id < 0:
-#             return 0  # 不迁移
-        
-#         # 根据 target_id 找到对应的 target_index
-#         target_index = -1
-#         for i, sat in enumerate(target_sat_list):
-#             if sat.id == target_id:
-#                 target_index = i
-#                 break
-#         if target_index == -1:
-#             return 0  # target_id 不在 target_sat_list 中，返回不迁移
-        
-#         # 使用 target_index 进行编码：1 + service_id * len(target_sat_list) + target_index
-#         return 1 + service_id * max_target_sat_num + target_index
-
-
-# # 卫星实体类
-# class Satellite(SatelliteNode):
-#     '''
-#     对卫星属性的封装
-#     '''
-#     def __init__(self, id, h, i, comp_resource, tran_power, tran_gain, rec_gain, tle_line1, tle_line2):
-#         super().__init__(id, h, i, comp_resource, tran_power, tran_gain, rec_gain, tle_line1, tle_line2)
-#         # 卫星状态空间
-#         self.state = SatelliteObs()
-#         # 卫星动作空间
-#         self.action = SatelliteAction()
 
 
 ### 工具函数
@@ -666,6 +613,8 @@ class Walker(object):
         self.sat_tran_power = sat_tran_power
         self.sat_tran_gain = sat_tran_gain
         self.sat_rec_gain = sat_rec_gain
+        self.sat_kappa_sat = sat_kappa_sat
+        self.sat_buffer_capacity = sat_buffer_capacity
 
     def _generate_tles_line2(self, N, h, i, P, F=int(1)):
         """
@@ -874,7 +823,7 @@ class SatelliteWorld(object):
         # 用户簇列表，元素是IoTDevice对象
         self.user_clusters = []
         # 云数据中心
-        self.cloud = None
+        self.cloud_server = None
 
         # 最大时间步——在创建world时用脚本中的episode_length赋值
         self.world_length = 100
@@ -885,7 +834,7 @@ class SatelliteWorld(object):
         # 物理世界的时间，对应年月日
         # self.time = 0  # 删除float类型
         # 时间步长，也就是world_step一步对应的物理世界的时间
-        self.dt = 1.0
+        self.dt = 2.0
         # 新增：当前物理世界的时间对象
         self.current_time = time
         # 创建初始时间的深拷贝，避免引用问题
@@ -934,30 +883,7 @@ class SatelliteWorld(object):
             sat.target_sat_list.clear()
             
         self.walker._update_sat_links(self.current_time, self.satellites, self.sat_topology, self.sat_links)
-    #     self.sat_topology.clear()
-    #     self.sat_links.clear()
-    #     # 遍历world中所有卫星，计算与其他卫星的距离和链路速率
-    #     for i, sat1 in enumerate(self.satellites):
-    #         sat1.target_sat_list.clear()
-    #         self.sat_topology[sat1.id] = []
-    #         for j, sat2 in enumerate(self.satellites):
-    #             if i == j:
-    #                 continue
-    #             dist = get_sat_dist(sat1, sat2, time)
-    #             # 打印调试信息
-    #             # print("卫星间距离 sat{} and sat{}: {}".format(sat1.id, sat2.id, dist))
-    #             if dist == np.inf:
-    #                 continue
-    #             rate = link_data_rate(sat1, sat2, dist, time)
-    #             # 更新全局卫星拓扑和链路信息
-    #             self.sat_topology[sat1.id].append(sat2.id)
-    #             self.sat_links[(sat1.id, sat2.id)] = {
-    #                 "distance": dist,
-    #                 "data_rate": rate
-    #             }
-    #             # 更新卫星的target_sat_list
-    #             sat1.target_sat_list.append(sat2)
-    #     print("卫星间连接关系", self.sat_topology)
+    
     
     # 【新增】物理世界总秒数计算（仅天、时、分、秒，可进一步支持月/年）
     def get_world_time_in_seconds(self, t: Time) -> int:
@@ -976,7 +902,7 @@ class SatelliteWorld(object):
             sat.visible_user.clear()
             for user in self.user_clusters:
                 dist = sat._get_visible_user(user, time)
-                # 打印调试信息
+                #打印调试信息
                 # print("计算可见性 user{} and sat{}: {}".format(user.id, sat.id, dist))
                 # 更新全局的用户-卫星链路信息-可见性和距离，不可见则dist=-1
                 self.user_sat_visibility[(user.id, sat.id)] = dist
@@ -995,17 +921,49 @@ class SatelliteWorld(object):
                 if dist > 0:
                     sat.visible_user.append(user)
             # print(f"卫星{sat.id}的可见用户列表{sat.visible_user}")
+            
+            # 更新云数据中心cloudServer的可见性
+            d_cs = sat._get_visible_user(self.cloud_server, time)
+            self.user_sat_visibility[(self.cloud_server.id, sat.id)] = d_cs
+            if d_cs > 0:
+                sat.visible_user.append(self.cloud_server)
         # print("用户-卫星可见性信息", self.user_sat_visibility)
         #logger.info(f"用户-卫星可见性信息: {self.user_sat_visibility}")
         #logger.info(f"用户-卫星剩余可见时间: {self.visible_time}")
         # print("用户-卫星剩余可见时间: ", t_rem)
     
-    
+    def _update_cloud_current_sat(self, cloud: CloudServer):
+        '''
+        更新云端当前服务卫星
+        '''
+        best_sat = None
+        best_dist = float("inf")
+        for s in self.satellites:
+            d = self.user_sat_visibility.get((cloud.id, s.id), -1)
+            if d > 0 and d < best_dist:
+                best_dist = d
+                best_sat = s
+        cloud.current_sat = best_sat
+
+    def _update_device_current_sat(self, device: IoTDevice):
+        """
+         将设备当前卫星设为可见且距离最近的卫星（卸载到云端时用于计算上行等）
+        """
+        best_sat = None
+        best_dist = float("inf")
+        for s in self.satellites:
+            d = self.user_sat_visibility.get((device.id, s.id), -1)
+            if d > 0 and d < best_dist:
+                best_dist = d
+                best_sat = s
+        # if best_sat is None:
+        #     print(f"[错误] 用户{device.id}的当前最近卫星为None")
+        return best_sat
 
     '''
         卸载到本地设备时的延迟和能耗计算
     '''
-    def compute_local_delay(device: IoTDevice, task: Task) -> float:
+    def compute_local_delay(self, device: IoTDevice, task: Task) -> float:
         """
         
         T_i^{loc} = (Z_i * k_i) / f_i^{loc}
@@ -1015,34 +973,35 @@ class SatelliteWorld(object):
         return total_cycles / device.f_local
 
 
-    def compute_local_energy(device: IoTDevice, task: Task) -> float:
+    def compute_local_energy(self, device: IoTDevice, task: Task) -> float:
         """
         E_i^{loc} = κ_ue * (f_i^{loc})^2 * (Z_i * k_i) 计算能耗
         """
-        total_cycles = task.task_size * task.computing_requirement
-        return device.kappa_ue * (device.f_local ** 2) * total_cycles
+        total_cycles = task.task_size * task.computing_requirement * 1e9 #cycles
+        f_local = device.f_local * 1e9
+        return device.kappa_ue * (f_local ** 2) * total_cycles#cycles
 
     
     '''
     卸载到卫星边缘计算时的延迟和能耗计算
     '''
     def _transmission_rate(self, device: UserCluster, task: Task, sat: SatMECNode):
-         # 获取链路信息
-        if device.current_sat is None:
-            print(f"[错误] 用户{device.id}的current_sat为None，无法计算通信延迟")
-            return float('inf')
+        # # # 获取链路信息
+        # if device.current_sat is None:
+        #     print(f"[错误] 用户{device.id}的current_sat为None，无法计算通信延迟")
+        #     return float('inf')
         # 获取链路信息
         d_us = self.user_sat_visibility.get((device.id, sat.id))
         if d_us == -1:
             print(f"[ERROR!] 用户{device.id}到卫星{sat.id}的距离为-1")
             return 0
 
-        # 2. 获取参数
-        D_u = task.task_size  # 上传数据量，单位kbit
+        # # 2. 获取参数
+        # D_u = task.task_size  # 上传数据量，单位kbit
         c = 3e8  # 光速 m/s
 
         # 3. 信道参数 - 修正为更合理的值
-        B_ui = 8  # MHz，用户到卫星的通信带宽
+        B_ui = 1  # 8 MHz，用户到卫星的通信带宽
         P_u = 1     # W，用户发射功率
         # 修正信道增益系数，考虑自由空间路径损耗
         # 自由空间路径损耗: L = (4πd/λ)^2，其中λ = c/f，f ≈ 2GHz
@@ -1053,8 +1012,8 @@ class SatelliteWorld(object):
         # 自由空间路径损耗
         path_loss = (4 * np.pi * d_us_m / wavelength) ** 2
         # 假设用户终端天线增益 G_t_dBi = 10 dBi, 卫星天线增益 G_r_dBi = 41 dBi
-        G_t = 10**(5 / 10)  # 转换为线性值
-        G_r = 10**(20 / 10)  # 转换为线性值
+        G_t = 10**(5 / 10)  #5  转换为线性值
+        G_r = 10**(40 / 10)  #20  转换为线性值
         # 信道增益 = G_t * G_r/路径损耗
         h_ui = G_t * G_r / path_loss
         
@@ -1075,7 +1034,7 @@ class SatelliteWorld(object):
         计算用户设备到卫星sat的通信延迟
         """
         D_u = task.task_size  # kbit
-        R_ui = self._transmission_rate(device, sat)
+        R_ui = self._transmission_rate(device, task, sat)
         if R_ui == 0:
             return float('inf')
 
@@ -1107,15 +1066,15 @@ class SatelliteWorld(object):
         - R_up: 上行速率 (bit/s)
         - distance_km: 星地距离 (km)
         """
-        Z_bits = task.task_size  # 如果你用的是 bit; 若是 kbit, 记得乘 1e3
-        total_cycles = Z_bits * task.computing_requirement
+        total_cycles = task.task_size * task.computing_requirement
         # 通信延迟
-        T_comm = self._compute_communication_delay(device, sat)
+        T_comm = self._compute_communication_delay(device, task, sat)
         # 排队延迟
         T_queue = sat.get_queue_delay()
         # 计算延迟
         f_comp = sat.comp_resource / len(sat.service_users)
         T_comp = total_cycles / f_comp
+        # print(f"设备{device.id}, 卫星{sat.id}, 通信延迟: {T_comm:.2f}s, 排队延迟: {T_queue:.2f}s, 计算延迟: {T_comp:.2f}s")
 
         return T_comm + T_queue + T_comp
 
@@ -1127,17 +1086,25 @@ class SatelliteWorld(object):
         E_{i,s}^{trans} = P_i^{tx} * Z_i / R_{i,s}^{up} 发射功率 任务大小 上行传输速率
         E_{i,s}^{comp}  = κ_sat * (f_s^{comp})^2 * (Z_i * k_i) 能耗因子 计算资源 任务所需cycles
         """
-        Z_bits = task.task_size
-        total_cycles = Z_bits * task.computing_requirement
+        Z_kbits = task.task_size
+        total_cycles = Z_kbits * task.computing_requirement * 1e9#cycles
 
         R_up = self._transmission_rate(device, task, sat)
         if R_up <= 0:
             E_tx = float('inf')
         else:
-            E_tx = device.p_tx * Z_bits / R_up
+            E_tx = device.p_tx * Z_kbits * 1e3 / R_up
 
-        f_comp = sat.comp_resource / len(sat.service_users)
-        E_comp = sat.kappa_sat * (f_comp ** 2) * total_cycles
+        f_comp_allocated = sat.comp_resource / len(sat.service_users) * 1e9
+
+        # 设置单任务最大可分配频率上限 (例如 2.0 GHz)
+        MAX_F_COMP = 3e9 # Hz
+        # 取实际分配值
+        f_comp = min(f_comp_allocated, MAX_F_COMP)
+
+        E_comp = sat.kappa_sat * ((f_comp) ** 2) * total_cycles  #cycles
+        # print(f"计算资源: {f_comp:.2e}cycles/s, 总CPU周期数: {total_cycles:.2e}cycles, 能耗系数: {sat.kappa_sat:.2e}J/cycles")
+        # print(f"设备{device.id}, 卫星{sat.id}, 通信能耗: {E_tx:.2f}J, 计算能耗: {E_comp:.2f}J")
         return E_tx + E_comp
 
 
@@ -1162,6 +1129,23 @@ class SatelliteWorld(object):
             return list(range(a, b + 1))
         else:
             return list(range(a, b - 1, -1))
+    
+    def get_backhaul_distance(self, device: IoTDevice, cloud: CloudServer, best_sat: SatMECNode) -> float:
+        """
+        计算设备到云中心的距离
+        """
+        # 将设备当前卫星设为可见且距离最近的卫星（用于计算上行等）
+        sat1 = best_sat
+        
+        path_sat_ids = self.get_ISL_path(sat1, cloud.current_sat)
+        total = 0.0
+        for u, v in zip(path_sat_ids[:-1], path_sat_ids[1:]):
+            link = self.sat_links.get((u, v))
+            if link is None:
+                return float('inf')
+            total += link["distance"]
+        return total
+
 
     def compute_backhaul_delay(self, device: IoTDevice, task: Task,
                                sat_in: SatMECNode, sat_out: SatMECNode,
@@ -1218,6 +1202,7 @@ class SatelliteWorld(object):
         T_down = self._compute_communication_delay(cloud, task, sat_out)
         # 计算延迟
         T_exec = total_cycles / cloud.f_cloud
+        # print(f"设备{device.id}, 云端接入延迟: {T_access:.2f}s, ISL回传延迟: {T_backhaul:.2f}s, 下行延迟: {T_down:.2f}s, 计算延迟: {T_exec:.2f}s")
         return T_access + T_backhaul + T_down + T_exec
 
 
@@ -1237,91 +1222,92 @@ class SatelliteWorld(object):
             float: 总能耗（J）
         """
         path_sat_ids = self.get_ISL_path(device.current_sat, cloud.current_sat)
-        if len(path_sat_ids) < 2:
-            return 0.0
 
         Z_bits = task.task_size
         backhaul_energy = 0.0
-        for u, v in zip(path_sat_ids[:-1], path_sat_ids[1:]):
-            link = self.sat_links.get((u, v))
-            if link is None:
-                return float('inf')
-            R_ISL = link.get("data_rate")
-            if R_ISL <= 0:
-                return float('inf')
-            backhaul_energy += P_ISL * Z_bits / R_ISL
+        if len(path_sat_ids) < 2:
+            backhaul_energy = 0.0
+        else:
+            for u, v in zip(path_sat_ids[:-1], path_sat_ids[1:]):
+                link = self.sat_links.get((u, v))
+                if link is None:
+                    return float('inf')
+                R_ISL = link.get("data_rate")
+                if R_ISL <= 0:
+                    return float('inf')
+                backhaul_energy += P_ISL * Z_bits * 1e3 / R_ISL
 
         R_up = self._transmission_rate(device, task, device.current_sat)
         if R_up <= 0:
             E_tx = float('inf')
         else:
-            E_tx = device.p_tx * Z_bits / R_up
-
+            E_tx = device.p_tx * Z_bits *1e3 / R_up
+        # print(f"设备{device.id}, 云端上行能耗: {E_tx:.2f}J, ISL能耗: {backhaul_energy:.2f}J")
         return E_tx + backhaul_energy
 
 
 
-    def get_user_service_status(self, agent: Satellite):
-        """
-        判断卫星agent上所有用户的服务状态
-        Args:
-            agent: Satellite对象，需要判断服务状态的卫星
-        Returns:
-            dict: 用户ID到服务状态的映射，True表示服务成功，False表示服务失败
-        """
-        service_status_dict = {}
+    # def get_user_service_status(self, agent: Satellite):
+    #     """
+    #     判断卫星agent上所有用户的服务状态
+    #     Args:
+    #         agent: Satellite对象，需要判断服务状态的卫星
+    #     Returns:
+    #         dict: 用户ID到服务状态的映射，True表示服务成功，False表示服务失败
+    #     """
+    #     service_status_dict = {}
         
-        # 遍历卫星服务的所有用户
-        for user in agent.service_users:
-            # 检查用户是否有当前服务卫星
-            if user.current_sat is None:
-                print(f"[服务状态] 用户{user.id}没有分配服务卫星，服务失败")
-                service_status_dict[user.id] = False
-                continue
+    #     # 遍历卫星服务的所有用户
+    #     for user in agent.service_users:
+    #         # 检查用户是否有当前服务卫星
+    #         if user.current_sat is None:
+    #             print(f"[服务状态] 用户{user.id}没有分配服务卫星，服务失败")
+    #             service_status_dict[user.id] = False
+    #             continue
             
-            # 检查用户与当前服务卫星的可见性
-            visibility_key = (user.id, user.current_sat.id)
-            if visibility_key not in self.user_sat_visibility:
-                print(f"[服务状态] 用户{user.id}与卫星{user.current_sat.id}的可见性信息不存在，服务失败")
-                service_status_dict[user.id] = False
-                continue
+    #         # 检查用户与当前服务卫星的可见性
+    #         visibility_key = (user.id, user.current_sat.id)
+    #         if visibility_key not in self.user_sat_visibility:
+    #             print(f"[服务状态] 用户{user.id}与卫星{user.current_sat.id}的可见性信息不存在，服务失败")
+    #             service_status_dict[user.id] = False
+    #             continue
             
-            dist = self.user_sat_visibility[visibility_key]
-            if dist == -1:
-                print(f"[服务状态] 用户{user.id}与卫星{user.current_sat.id}不可见(dist={dist})，服务失败")
-                service_status_dict[user.id] = False
-                continue
+    #         dist = self.user_sat_visibility[visibility_key]
+    #         if dist == -1:
+    #             print(f"[服务状态] 用户{user.id}与卫星{user.current_sat.id}不可见(dist={dist})，服务失败")
+    #             service_status_dict[user.id] = False
+    #             continue
             
-            # # 检查卫星是否有足够的计算资源
-            # if user.current_sat.comp_resource < user.service_instance.instance_size:
-            #     print(f"[服务状态] 卫星{user.current_sat.id}资源不足(需要{user.service_instance.instance_size}，剩余{user.current_sat.comp_resource})，服务失败")
-            #     service_status_dict[user.id] = False
-            #     continue
+    #         # # 检查卫星是否有足够的计算资源
+    #         # if user.current_sat.comp_resource < user.service_instance.instance_size:
+    #         #     print(f"[服务状态] 卫星{user.current_sat.id}资源不足(需要{user.service_instance.instance_size}，剩余{user.current_sat.comp_resource})，服务失败")
+    #         #     service_status_dict[user.id] = False
+    #         #     continue
             
-            print(f"[服务状态] 用户{user.id}服务成功，当前服务卫星{user.current_sat.id}，距离{dist:.2f}km")
-            service_status_dict[user.id] = True
+    #         print(f"[服务状态] 用户{user.id}服务成功，当前服务卫星{user.current_sat.id}，距离{dist:.2f}km")
+    #         service_status_dict[user.id] = True
         
-        return service_status_dict
+    #     return service_status_dict
 
 
-    def _sats_migration_cost(self, sat: Satellite, target_sat: Satellite):
-        """
-        计算卫星迁移成本
-        Args:
-            sat: Satellite对象，源卫星
-            target_sat: Satellite对象，目标卫星
-        Returns:
-            float: 迁移成本
-        """
-        migration_cost = 0.0
-        c = 3e8
-        rate = self.sat_links[(sat.id, target_sat.id)]["data_rate"]
-        dist = self.sat_links[(sat.id, target_sat.id)]["distance"]
-        if rate > 0:
-            prop_delay = dist * 1000 / c
-            bw_cost = 10e9 / rate
-            migration_cost = 0.5*prop_delay + 0.5*bw_cost  
-        return migration_cost
+    # def _sats_migration_cost(self, sat: Satellite, target_sat: Satellite):
+    #     """
+    #     计算卫星迁移成本
+    #     Args:
+    #         sat: Satellite对象，源卫星
+    #         target_sat: Satellite对象，目标卫星
+    #     Returns:
+    #         float: 迁移成本
+    #     """
+    #     migration_cost = 0.0
+    #     c = 3e8
+    #     rate = self.sat_links[(sat.id, target_sat.id)]["data_rate"]
+    #     dist = self.sat_links[(sat.id, target_sat.id)]["distance"]
+    #     if rate > 0:
+    #         prop_delay = dist * 1000 / c
+    #         bw_cost = 10e9 / rate
+    #         migration_cost = 0.5*prop_delay + 0.5*bw_cost  
+    #     return migration_cost
     
     def _future_dist(self, user, sat):
         visibility_vector = []
@@ -1355,59 +1341,59 @@ class SatelliteWorld(object):
     
 
     
-    def plot_step_positions(self, step_idx, save_dir="satellite_steps"):
+    # def plot_step_positions(self, step_idx, save_dir="satellite_steps"):
 
-        if not os.path.exists(save_dir):
-            os.makedirs(save_dir)
+    #     if not os.path.exists(save_dir):
+    #         os.makedirs(save_dir)
 
-        fig = plt.figure()
-        ax = fig.add_subplot(111, projection='3d')
+    #     fig = plt.figure()
+    #     ax = fig.add_subplot(111, projection='3d')
 
-        # 1. 绘制地球球体
-        r = 6371  # 地球半径，单位km
-        u, v = np.mgrid[0:2*np.pi:40j, 0:np.pi:20j]
-        x = r * np.cos(u) * np.sin(v)
-        y = r * np.sin(u) * np.sin(v)
-        z = r * np.cos(v)
-        ax.plot_surface(x, y, z, color='deepskyblue', alpha=0.3)
+    #     # 1. 绘制地球球体
+    #     r = 6371  # 地球半径，单位km
+    #     u, v = np.mgrid[0:2*np.pi:40j, 0:np.pi:20j]
+    #     x = r * np.cos(u) * np.sin(v)
+    #     y = r * np.sin(u) * np.sin(v)
+    #     z = r * np.cos(v)
+    #     ax.plot_surface(x, y, z, color='deepskyblue', alpha=0.3)
 
-        # 2. 绘制所有卫星
-        sat_x, sat_y, sat_z = [], [], []
-        for sat in self.satellites:
-            pos = sat._satellite_pos(self.current_time)  # 获取当前step卫星位置
-            sat_x.append(pos[0])
-            sat_y.append(pos[1])
-            sat_z.append(pos[2])
-            ax.text(pos[0], pos[1], pos[2], f"S{sat.id}", fontsize=8, color='red')  # 标注卫星编号
-        ax.scatter(sat_x, sat_y, sat_z, c='red', marker='o', label='Satellites')
+    #     # 2. 绘制所有卫星
+    #     sat_x, sat_y, sat_z = [], [], []
+    #     for sat in self.satellites:
+    #         pos = sat._satellite_pos(self.current_time)  # 获取当前step卫星位置
+    #         sat_x.append(pos[0])
+    #         sat_y.append(pos[1])
+    #         sat_z.append(pos[2])
+    #         ax.text(pos[0], pos[1], pos[2], f"S{sat.id}", fontsize=8, color='red')  # 标注卫星编号
+    #     ax.scatter(sat_x, sat_y, sat_z, c='red', marker='o', label='Satellites')
 
-        # 3. 绘制所有用户
-        user_x, user_y, user_z = [], [], []
-        for user in self.user_clusters:
-            # 需实现经纬度到xyz的转换
-            lon, lat = user.lon, user.lat
-            pos = [
-                r * np.cos(np.radians(lat)) * np.cos(np.radians(lon)),
-                r * np.cos(np.radians(lat)) * np.sin(np.radians(lon)),
-                r * np.sin(np.radians(lat))
-            ]
-            user_x.append(pos[0])
-            user_y.append(pos[1])
-            user_z.append(pos[2])
-            ax.text(pos[0], pos[1], pos[2], f"U{user.id}", fontsize=8, color='green')  # 标注用户编号
-        ax.scatter(user_x, user_y, user_z, c='green', marker='^', label='Users')
+    #     # 3. 绘制所有用户
+    #     user_x, user_y, user_z = [], [], []
+    #     for user in self.user_clusters:
+    #         # 需实现经纬度到xyz的转换
+    #         lon, lat = user.lon, user.lat
+    #         pos = [
+    #             r * np.cos(np.radians(lat)) * np.cos(np.radians(lon)),
+    #             r * np.cos(np.radians(lat)) * np.sin(np.radians(lon)),
+    #             r * np.sin(np.radians(lat))
+    #         ]
+    #         user_x.append(pos[0])
+    #         user_y.append(pos[1])
+    #         user_z.append(pos[2])
+    #         ax.text(pos[0], pos[1], pos[2], f"U{user.id}", fontsize=8, color='green')  # 标注用户编号
+    #     ax.scatter(user_x, user_y, user_z, c='green', marker='^', label='Users')
 
-        # 设置视角
-        ax.view_init(elev=30, azim=60)
+    #     # 设置视角
+    #     ax.view_init(elev=30, azim=60)
 
-        ax.set_title(f"Step {step_idx} 卫星与用户三维分布")
-        ax.set_xlabel("X (km)")
-        ax.set_ylabel("Y (km)")
-        ax.set_zlabel("Z (km)")
-        ax.legend()
+    #     ax.set_title(f"Step {step_idx} 卫星与用户三维分布")
+    #     ax.set_xlabel("X (km)")
+    #     ax.set_ylabel("Y (km)")
+    #     ax.set_zlabel("Z (km)")
+    #     ax.legend()
 
-        plt.savefig(os.path.join(save_dir, f"satellite_step_{step_idx}.png"))
-        plt.close()
+    #     plt.savefig(os.path.join(save_dir, f"satellite_step_{step_idx}.png"))
+    #     plt.close()
 
     
 
